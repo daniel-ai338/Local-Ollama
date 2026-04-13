@@ -1,37 +1,48 @@
+"""
+RAG + Multi-Agent + Voice API
+Endpoints:
+  GET  /api/health
+  POST /api/upload
+  POST /api/chat          — text chat via orchestrator
+  POST /api/voice         — audio → transcribe → orchestrator
+  POST /api/feedback      — store rating + comment
+  GET  /api/feedback/stats
+  DELETE /api/documents
+"""
 from __future__ import annotations
-
 import logging
 from contextlib import asynccontextmanager
 from typing import Annotated
 
 import ollama
-import psycopg
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.documents import chunk_text, extract_text_from_bytes
-from app.embeddings import embed_texts, run_chat
+from app.documents import chunk_text, extract_text
+from app.embeddings import embed_texts
 from app.store import PgVectorStore, create_store
+from app.agents import Orchestrator
 
 logger = logging.getLogger(__name__)
 
 _store: PgVectorStore | None = None
+_orchestrator: Orchestrator | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _store
-    store = create_store()
-    _store = store
+    global _store, _orchestrator
+    _store = create_store()
+    _orchestrator = Orchestrator(_store)
     try:
         yield
     finally:
-        store.close()
+        _store.close()
 
 
-app = FastAPI(title="RAG + Ollama API", lifespan=lifespan)
+app = FastAPI(title="RAG Multi-Agent API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -41,146 +52,111 @@ app.add_middleware(
 )
 
 
-def _ollama_health_client() -> ollama.Client:
-    return ollama.Client(host=settings.ollama_host, timeout=15.0)
-
-
-class ChatRequest(BaseModel):
-    message: str
-
-
-class ChatResponse(BaseModel):
-    answer: str
-    sources: list[str]
-
+# ── health ────────────────────────────────────────────────────────────────────
 
 @app.get("/api/health")
 def health():
-    out: dict = {"ok": True}
+    result: dict = {"ok": True}
     try:
-        _ollama_health_client().list()
-        out["ollama"] = "reachable"
+        ollama.Client(host=settings.ollama_host, timeout=15).list()
+        result["ollama"] = "reachable"
     except Exception as e:
-        out["ok"] = False
-        out["ollama"] = str(e)
+        result["ok"] = False
+        result["ollama"] = str(e)
     try:
         _store.ping()
-        out["postgres"] = "reachable"
+        result["postgres"] = "reachable"
     except Exception as e:
-        out["ok"] = False
-        out["postgres"] = str(e)
-    out["embed_model"] = settings.ollama_embed_model
-    out["chat_model"] = settings.ollama_chat_model
-    return out
+        result["ok"] = False
+        result["postgres"] = str(e)
+    result["embed_model"] = settings.ollama_embed_model
+    result["chat_model"] = settings.ollama_chat_model
+    return result
 
+
+# ── upload ────────────────────────────────────────────────────────────────────
 
 @app.post("/api/upload")
 async def upload(file: Annotated[UploadFile, File()]):
     if not file.filename:
-        raise HTTPException(status_code=400, detail="Missing filename")
+        raise HTTPException(400, "Missing filename")
     data = await file.read()
     if not data:
-        raise HTTPException(status_code=400, detail="Empty file")
+        raise HTTPException(400, "Empty file")
 
     try:
-        raw = extract_text_from_bytes(file.filename, data)
+        raw = extract_text(file.filename, data)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(400, str(e)) from e
 
     chunks = chunk_text(raw, settings.chunk_size, settings.chunk_overlap)
     if not chunks:
-        raise HTTPException(
-            status_code=400,
-            detail="No text chunks produced (file may be empty or whitespace only).",
-        )
+        raise HTTPException(400, "No text extracted from file.")
 
-    try:
-        embeddings = embed_texts(chunks)
-        n = _store.add_chunks(chunks, embeddings, file.filename)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except HTTPException:
-        raise
-    except psycopg.Error as e:
-        logger.exception("Postgres error during upload")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Database error while saving chunks: {e}",
-        ) from e
-    except Exception as e:
-        logger.exception("Unexpected upload error")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Upload failed ({type(e).__name__}): {e}",
-        ) from e
-
+    embeddings = embed_texts(chunks)
+    n = _store.add_chunks(chunks, embeddings, file.filename)
     return {"filename": file.filename, "chunks_stored": n}
 
 
-@app.post("/api/chat", response_model=ChatResponse)
+# ── chat ──────────────────────────────────────────────────────────────────────
+
+class ChatRequest(BaseModel):
+    message: str
+    session_id: str = "default"
+
+
+@app.post("/api/chat")
 def chat(body: ChatRequest):
     msg = body.message.strip()
     if not msg:
-        raise HTTPException(status_code=400, detail="Empty message")
+        raise HTTPException(400, "Empty message")
+    result = _orchestrator.run(msg, session_id=body.session_id)
+    return result
 
-    try:
-        q_emb = embed_texts([msg])[0]
-        hits = _store.query_similar(q_emb, settings.retrieve_top_k)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except HTTPException:
-        raise
-    except psycopg.Error as e:
-        logger.exception("Postgres error during chat retrieval")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Database error during search: {e}",
-        ) from e
 
-    if not hits:
-        return ChatResponse(
-            answer="No documents are indexed yet. Upload a PDF or text file first.",
-            sources=[],
-        )
+# ── voice ─────────────────────────────────────────────────────────────────────
 
-    context_blocks = []
-    sources: list[str] = []
-    for src, doc in hits:
-        if src not in sources:
-            sources.append(src)
-        context_blocks.append(f"[Source: {src}]\n{doc}")
-    context = "\n\n---\n\n".join(context_blocks)
-    system = (
-        "You are a precise assistant. Answer using only the context below. "
-        "If the context does not contain enough information, say you do not know. "
-        "Cite which source filenames you used when relevant."
-    )
-    user = f"Context:\n{context}\n\nQuestion:\n{msg}"
+@app.post("/api/voice")
+async def voice(file: Annotated[UploadFile, File()], session_id: str = "default"):
+    """Accept audio file, transcribe, then run through orchestrator."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty audio")
 
-    try:
-        answer = run_chat(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ]
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Unexpected chat error")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Chat failed ({type(e).__name__}): {e}",
-        ) from e
+    from app.voice import transcribe
+    mime = file.content_type or "audio/webm"
+    text = transcribe(data, mime)
+    if not text:
+        raise HTTPException(422, "Could not transcribe audio. Speak clearly and try again.")
 
-    return ChatResponse(answer=answer, sources=sources)
+    result = _orchestrator.run(text, session_id=session_id)
+    result["transcript"] = text
+    return result
 
+
+# ── feedback ──────────────────────────────────────────────────────────────────
+
+class FeedbackRequest(BaseModel):
+    query: str
+    response: str
+    rating: int = Field(..., ge=1, le=5)
+    comment: str = ""
+
+
+@app.post("/api/feedback")
+def feedback(body: FeedbackRequest):
+    _store.save_feedback(body.query, body.response, body.rating, body.comment)
+    return {"ok": True}
+
+
+@app.get("/api/feedback/stats")
+def feedback_stats():
+    return _store.get_feedback_stats()
+
+
+# ── documents ─────────────────────────────────────────────────────────────────
 
 @app.delete("/api/documents")
 def delete_documents():
-    try:
-        _store.clear()
-    except psycopg.Error as e:
-        logger.exception("Postgres error clearing documents")
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    _store.clear_chunks()
     return {"ok": True}
